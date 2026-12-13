@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>PacketLens</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#0f1720;color:#e6edf3}
+h1{margin:0 0 4px}h2{font-size:1.1rem;margin-top:24px}
+.card{background:#182432;border-radius:8px;padding:12px;margin:8px 0}
+.high{border-left:4px solid #ff6b6b}.medium{border-left:4px solid #ffc857}.low{border-left:4px solid #5ec8ff}
+button,input{font:inherit;margin:4px 4px 4px 0;max-width:100%}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.8rem}
+td,th{border-bottom:1px solid #2b3a4d;padding:4px 6px;text-align:left;white-space:nowrap}
+</style>
+</head>
+<body>
+<h1>PacketLens</h1>
+<p>Network capture analyser. Files stay on your device.</p>
+<div class="card">Only analyse traffic you own or have written permission to monitor. In South Africa, RICA and POPIA apply.</div>
+<input type="file" id="file" accept=".pcap,.pcapng,.cap">
+<button id="demo">Load demo attack</button>
+<label><input type="checkbox" id="mask"> Mask IP addresses</label>
+<div id="status"></div>
+<h2>Security alerts</h2><div id="alerts">No capture loaded.</div>
+<h2>Protocols</h2><div id="stats"></div>
+<h2>Packets</h2>
+<input id="filter" placeholder="Filter: IP, port or protocol">
+<button id="export">Export CSV</button>
+<div class="scroll"><table id="table"></table></div>
+
+<script id="core">
+const u16=(b,o)=>(b[o]<<8)|b[o+1];
+const mac=(b,o)=>Array.from(b.slice(o,o+6),x=>x.toString(16).padStart(2,'0')).join(':');
+const ip4=(b,o)=>b.slice(o,o+4).join('.');
+const ip6=(b,o)=>Array.from({length:8},(_,i)=>u16(b,o+i*2).toString(16)).join(':');
+const text=(b,o,n)=>String.fromCharCode(...b.slice(o,o+n));
+
+// Reads classic pcap and pcapng files into raw frames
+function parseCapture(buf){
+  const v=new DataView(buf), out=[];
+  if(buf.byteLength<24) throw new Error('File too small to be a capture');
+  if(v.getUint32(0)===0x0a0d0d0a){
+    let o=0, le=true, ifs=[];
+    while(o+12<=buf.byteLength){
+      const isSection=v.getUint32(o)===0x0a0d0d0a;
+      if(isSection){le=v.getUint32(o+8,true)===0x1a2b3c4d; ifs=[];}
+      const type=v.getUint32(o,le), len=v.getUint32(o+4,le);
+      if(len<12||o+len>buf.byteLength) break;
+      if(type===1){
+        let unit=1e-6, p=o+16;
+        while(p+4<=o+len-4){
+          const code=v.getUint16(p,le), n=v.getUint16(p+2,le);
+          if(!code) break;
+          if(code===9){const r=v.getUint8(p+4); unit=r&128?2**-(r&127):10**-r;}
+          p+=4+Math.ceil(n/4)*4;
+        }
+        ifs.push({link:v.getUint16(o+8,le),unit});
+      }
+      if(type===6&&len>=32){
+        const i=ifs[v.getUint32(o+8,le)], cap=v.getUint32(o+20,le);
+        if(i&&cap<=len-32) out.push({
+          ts:(v.getUint32(o+12,le)*4294967296+v.getUint32(o+16,le))*i.unit,
+          len:v.getUint32(o+24,le), link:i.link, data:new Uint8Array(buf,o+28,cap)});
+      }
+      o+=len;
+    }
+  }else{
+    const m=v.getUint32(0,true);
+    const le=m===0xa1b2c3d4||m===0xa1b23c4d;
+    const magic=v.getUint32(0,le);
+    if(magic!==0xa1b2c3d4&&magic!==0xa1b23c4d) throw new Error('Not a pcap or pcapng file');
+    const unit=magic===0xa1b23c4d?1e-9:1e-6, link=v.getUint32(20,le)&0xffff;
+    for(let o=24;o+16<=buf.byteLength;){
+      const cap=v.getUint32(o+8,le);
+      if(o+16+cap>buf.byteLength) break;
+      out.push({ts:v.getUint32(o,le)+v.getUint32(o+4,le)*unit,
+        len:v.getUint32(o+12,le), link, data:new Uint8Array(buf,o+16,cap)});
+      o+=16+cap;
+    }
+  }
+  return out;
+}
+
+function decode(f){
+  const b=f.data, p={ts:f.ts,len:f.len,src:'',dst:'',sport:null,dport:null,proto:'Other',info:''};
+  let o=0, type=0;
+  if(f.link===1){type=u16(b,12);o=14;}
+  else if(f.link===113){type=u16(b,14);o=16;}
+  else if(f.link===276){type=u16(b,0);o=20;}
+  else if(f.link===101){type=(b[0]>>4)===6?0x86dd:0x0800;}
+  else return p;
+  while(type===0x8100){type=u16(b,o+2);o+=4;}
+  if(type===0x0806&&b.length>=o+28){
+    p.proto='ARP';p.src=ip4(b,o+14);p.dst=ip4(b,o+24);p.mac=mac(b,o+8);p.arpOp=u16(b,o+6);
+    p.info=p.arpOp===2?p.src+' is at '+p.mac:'Who has '+p.dst+'?';
+    return p;
+  }
+  let next, end;
+  if(type===0x0800&&b.length>=o+20){
+    p.src=ip4(b,o+12);p.dst=ip4(b,o+16);next=b[o+9];p.proto='IPv4';
+    end=Math.min(b.length,o+u16(b,o+2)||b.length);
+    const frag=u16(b,o+6)&0x1fff;
+    o+=(b[o]&15)*4;
+    if(frag) return p;
+  }else if(type===0x86dd&&b.length>=o+40){
+    p.src=ip6(b,o+8);p.dst=ip6(b,o+24);next=b[o+6];p.proto='IPv6';
+    end=Math.min(b.length,o+40+u16(b,o+4));o+=40;
+  }else return p;
+
+  let payload=null;
+  if(next===6&&end>=o+20){
+    p.proto='TCP';p.sport=u16(b,o);p.dport=u16(b,o+2);
+    const fl=b[o+13];
+    p.syn=!!(fl&2)&&!(fl&16);
+    p.info=['FIN','SYN','RST','PSH','ACK'].filter((_,i)=>fl&(1<<i)).join(' ');
+    payload=b.slice(o+(b[o+12]>>4)*4,end);
+  }else if(next===17&&end>=o+8){
+    p.proto='UDP';p.sport=u16(b,o);p.dport=u16(b,o+2);payload=b.slice(o+8,end);
+  }else if(next===1||next===58){p.proto='ICMP';}
+
+  if(payload&&payload.length){
+    if(p.proto==='UDP'&&(p.sport===53||p.dport===53)&&payload.length>12){
+      let i=12, labels=[];
+      while(i<payload.length&&payload[i]&&payload[i]<64){labels.push(text(payload,i+1,payload[i]));i+=payload[i]+1;}
+      p.proto='DNS';p.dnsName=labels.join('.');p.dnsQuery=!(payload[2]&128);
+      p.info=(p.dnsQuery?'Query ':'Reply ')+p.dnsName;
+    }else if(p.proto==='TCP'){
+      const head=text(payload,0,1500);
+      if(/^(GET|POST|PUT|DELETE|HEAD) |^HTTP\//.test(head)){
+        p.proto='HTTP';p.info=head.split('\r\n')[0].split('?')[0].slice(0,80);
+        // Record only that credentials were sent, never the value
+        p.basicAuth=/\r\nAuthorization: *Basic /i.test(head);
+      }
+    }
+  }
+  return p;
+}
+
+const isPrivate=ip=>/^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|f[cd]|fe80)/i.test(ip);
+const isGroup=ip=>/^(2(2[4-9]|3\d)\.|255\.|ff)/i.test(ip);
+
+// Simple threshold rules, like a very small intrusion detection system
+function analyse(pkts){
+  const alerts=[], add=(level,title,detail,ips)=>alerts.push({level,title,detail,ips});
+  const ports=new Map(), syns=new Map(), arps=new Map(), clear=new Map(), out=new Map();
+  const get=(m,k,make)=>{if(!m.has(k))m.set(k,make());return m.get(k);};
+  const insecure={21:'FTP',23:'Telnet',80:'HTTP',110:'POP3',143:'IMAP'};
+  for(const p of pkts){
+    if(p.syn){
+      get(ports,p.src+'|'+p.dst,()=>new Set()).add(p.dport);
+      get(syns,p.dst+'|'+p.dport,()=>[]).push(p.ts);
+    }
+    if(p.proto==='ARP'&&p.src!=='0.0.0.0') get(arps,p.src,()=>new Set()).add(p.mac);
+    if(insecure[p.dport]&&!p.syn&&(p.proto==='TCP'||p.proto==='HTTP')) get(clear,p.dst+'|'+p.dport,()=>({n:0})).n++;
+    if(p.basicAuth) add('high','Password sent without encryption','HTTP Basic login from {0} to {1}',[p.src,p.dst]);
+    if(p.dnsQuery&&p.dnsName.length>60) add('medium','Unusually long DNS name','{0} sent a '+p.dnsName.length+'-character query. Possible DNS tunnelling.',[p.src]);
+    if(p.src&&isPrivate(p.src)&&!isPrivate(p.dst)&&!isGroup(p.dst)) out.set(p.src+'|'+p.dst,(out.get(p.src+'|'+p.dst)||0)+p.len);
+  }
+  for(const [k,s] of ports) if(s.size>=15) add('high','Possible port scan','{0} probed '+s.size+' ports on {1}',k.split('|'));
+  for(const [k,t] of syns){
+    t.sort((a,b)=>a-b);
+    let start=0, peak=0;
+    t.forEach((x,i)=>{while(x-t[start]>10)start++;peak=Math.max(peak,i-start+1);});
+    const [ip,port]=k.split('|');
+    if(peak>=100) add('high','Possible SYN flood',peak+' connection requests in 10s to {0} port '+port,[ip]);
+  }
+  for(const [ip,m] of arps) if(m.size>1) add('high','Possible ARP spoofing','{0} is claimed by '+m.size+' hardware addresses',[ip]);
+  for(const [k,c] of clear){
+    const [ip,port]=k.split('|');
+    add('low','Unencrypted service in use',insecure[port]+' traffic to {0} ('+c.n+' packets)',[ip]);
+  }
+  for(const [k,n] of out) if(n>5e6) add('medium','Large outbound transfer','{0} sent '+(n/1e6).toFixed(1)+' MB to {1}. Check for data exfiltration.',k.split('|'));
+  const rank={high:0,medium:1,low:2};
+  return alerts.sort((a,b)=>rank[a.level]-rank[b.level]);
+}
+
+// Synthetic traffic for demonstrations: no real network is involved
+function demoPackets(){
+  const out=[], base=(o)=>Object.assign({ts:out.length*0.05,len:60,sport:50000,dport:null,proto:'TCP',info:''},o);
+  for(let port=20;port<45;port++) out.push(base({src:'192.168.1.66',dst:'192.168.1.10',dport:port,syn:true,info:'SYN'}));
+  out.push(base({proto:'ARP',src:'192.168.1.1',dst:'192.168.1.10',mac:'aa:aa:aa:aa:aa:01',info:'ARP reply'}));
+  out.push(base({proto:'ARP',src:'192.168.1.1',dst:'192.168.1.10',mac:'bb:bb:bb:bb:bb:66',info:'ARP reply'}));
+  out.push(base({proto:'HTTP',src:'192.168.1.10',dst:'203.0.113.5',dport:80,info:'POST /login HTTP/1.1',basicAuth:true}));
+  out.push(base({proto:'DNS',src:'192.168.1.10',dst:'192.168.1.1',dport:53,dnsQuery:true,dnsName:'x'.repeat(55)+'.example.com',info:'Long query'}));
+  return out;
+}
+</script>
+
+<script>
+const $=id=>document.getElementById(id);
+let packets=[], alerts=[];
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const show=ip=>!$('mask').checked?ip:ip.includes('.')?ip.replace(/\.\d+\.\d+$/,'.x.x'):ip.replace(/(:[^:]*){4}$/,':x');
+const maskText=s=>!$('mask').checked?s:s.replace(/\b(\d+\.\d+)\.\d+\.\d+\b/g,'$1.x.x');
+const matches=()=>{
+  const q=$('filter').value.trim().toLowerCase();
+  return packets.filter(p=>!q||[p.src,p.dst,p.sport,p.dport,p.proto].join(' ').toLowerCase().includes(q));
+};
+const row=p=>[(p.ts-packets[0].ts).toFixed(3),show(p.src),p.sport??'',show(p.dst),p.dport??'',p.proto,p.len,maskText(p.info)];
+const heads=['Time (s)','Source','Port','Destination','Port','Protocol','Bytes','Info'];
+
+function renderTable(){
+  const m=matches();
+  $('table').innerHTML='<tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr>'+
+    m.slice(0,500).map(p=>'<tr>'+row(p).map(c=>'<td>'+esc(c)+'</td>').join('')+'</tr>').join('');
+}
+function render(){
+  $('status').textContent=packets.length+' packets loaded (table shows up to 500)';
+  $('alerts').innerHTML=alerts.map(a=>'<div class="card '+a.level+'"><b>'+a.level.toUpperCase()+': '+esc(a.title)+'</b><br>'+
+    esc(a.detail.replace(/\{(\d)\}/g,(_,i)=>show(a.ips[i])))+'</div>').join('')||'No alerts. This does not prove the network is safe.';
+  const n={};packets.forEach(p=>n[p.proto]=(n[p.proto]||0)+1);
+  $('stats').innerHTML=Object.entries(n).sort((a,b)=>b[1]-a[1]).map(([k,v])=>'<div>'+k+': '+v+
+    '<div style="height:6px;background:#5ec8ff;width:'+(v/packets.length*100)+'%"></div></div>').join('');
+  renderTable();
+}
+function load(list){packets=list;alerts=analyse(list);render();}
+
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try{
+    if(f.size>50e6) throw new Error('Use a capture under 50 MB');
+    const frames=parseCapture(await f.arrayBuffer());
+    if(!frames.length) throw new Error('No packets found');
+    load(frames.map(decode));
+  }catch(err){$('status').textContent='Could not read file: '+err.message;}
+};
+$('demo').onclick=()=>load(demoPackets());
+$('mask').onchange=()=>packets.length&&render();
+$('filter').oninput=()=>packets.length&&renderTable();
+$('export').onclick=()=>{
+  if(!packets.length)return;
+  const cell=c=>'"'+String(c).replace(/^([=+\-@])/,"'$1").replace(/"/g,'""')+'"';
+  const csv=[heads,...matches().map(row)].map(r=>r.map(cell).join(',')).join('\n');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
+  a.download='packetlens.csv';a.click();
+};
+</script>
+</body>
+</html>
